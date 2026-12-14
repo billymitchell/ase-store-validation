@@ -1,0 +1,306 @@
+<script>
+// Configuration constants
+// Must match the proxy's PROXY_RULES url exactly (including the trailing slash).
+// The proxy adds the ASE API key itself, so it never appears in this page.
+const ASE_API_URL = "https://api.ase.com/StoreValidationAPI/"; // Base URL for ASE API
+const CORS_PROXY_SERVER = "https://cors-proxy-2d73435ff595.herokuapp.com/"; // Proxy server for CORS
+const ASE_LOOKUP_TIMEOUT_MS = 20000; // A little longer than the proxy's 15s upstream timeout
+let aseLookupInProgress = false;
+
+// Store the last name entered for the validation message
+let lastNameLookup;
+
+// Dynamically fetch the current user's group names using Liquid
+{% if current_user %}
+  {% assign groupNames = "" %}
+  {% for group in current_user.groups %}
+    {% assign groupNames = groupNames | append: group.title %}
+    {% unless forloop.last %}
+      {% assign groupNames = groupNames | append: ", " %}
+    {% endunless %}
+  {% endfor %}
+{% endif %}
+
+// Store the user's group names in a JavaScript variable
+let userGroup = "{{ groupNames }}";
+console.log("userGroup", userGroup);
+
+// Fetch the product's validation requirements from Liquid
+const validationRequirements = "{{ product.note }}";
+
+// Split the validation requirements into an array and trim whitespace
+const requirements = validationRequirements.split(',').map(req => req.trim());
+
+// Select DOM elements for interaction
+const aseLookupForm = document.querySelector("form.ase_lookup");
+const addToCartButton = document.querySelector("input[name='add_to_cart']");
+const productForm = document.querySelector("form.simple_form.edit_website_product");
+const loadingContainer = document.querySelector(".loading-container");
+
+// Personalization input field for the product
+let personalization = document.querySelector("input[data-type='product-personalization']");
+
+// Make the personalization field read-only if validation is required
+if (personalization && !userGroup.includes("No Validation Required")) {
+  personalization.readOnly = true;
+}
+
+// Check if validation is required based on product requirements and user group
+if (validationRequirements && !userGroup.includes("No Validation Required")) {
+  // Disable the default form submission behavior for the "Add to Cart" button
+  addToCartButton.removeAttribute("type", "submit");
+
+  const aseIdInput = document.getElementById("ase-id");
+  aseIdInput.setAttribute("inputmode", "numeric");
+  aseIdInput.removeAttribute("maxlength");
+
+  function showAseIdMask(digits, digitsBeforeCaret) {
+    const padded = digits.padEnd(8, "X");
+    aseIdInput.value = `ASE-${padded.slice(0, 4)}-${padded.slice(4)}`;
+    const caret = 4 + digitsBeforeCaret + (digitsBeforeCaret >= 4 ? 1 : 0);
+    aseIdInput.setSelectionRange(caret, caret);
+  }
+
+  function updateAseIdMask() {
+    const value = aseIdInput.value;
+    const digits = value.replace(/[^0-9]/g, "").slice(0, 8);
+    const digitsBeforeCaret = value.slice(0, aseIdInput.selectionStart).replace(/[^0-9]/g, "").length;
+    showAseIdMask(digits, Math.min(digitsBeforeCaret, digits.length));
+  }
+
+  updateAseIdMask();
+  aseIdInput.addEventListener("input", updateAseIdMask);
+  aseIdInput.addEventListener("beforeinput", (event) => {
+    const caret = aseIdInput.selectionStart;
+    if (caret !== aseIdInput.selectionEnd || !event.cancelable) return;
+
+    // Backspace past the separator or the unused slots to remove the previous digit.
+    if (event.inputType === "deleteContentBackward" && /[-X]/.test(aseIdInput.value.charAt(caret - 1))) {
+      event.preventDefault();
+      const digits = aseIdInput.value.replace(/[^0-9]/g, "");
+      const index = aseIdInput.value.slice(0, caret).replace(/[^0-9]/g, "").length - 1;
+      if (index >= 0) {
+        showAseIdMask(digits.slice(0, index) + digits.slice(index + 1), index);
+      }
+    }
+  });
+
+  // Add a click event listener to handle validation
+  addToCartButton.addEventListener("click", async (event) => {
+    event.preventDefault(); // Prevent default form submission
+    if (aseLookupInProgress) return; // Ignore repeat clicks while a lookup is running
+    const idParts = /^(?:ASE-)?([0-9]{4})-?([0-9]{4})$/i.exec(aseIdInput.value.trim());
+    if (!idParts) {
+      alert("Enter the eight digits of the technician’s ASE ID.");
+      aseIdInput.focus();
+      return;
+    }
+    const aseId = `ASE-${idParts[1]}-${idParts[2]}`;
+    lastNameLookup = document.getElementById("ase-tech-last-name").value; // Get last name from input
+    loadingContainer.style.display = "flex"; // Show loading spinner
+    aseLookupInProgress = true;
+    try {
+      await fetchData(aseId, lastNameLookup); // Fetch validation data
+    } catch (error) {
+      // getASEData has already logged the error and alerted the user.
+    } finally {
+      aseLookupInProgress = false;
+      loadingContainer.style.display = "none";
+    }
+  });
+} else {
+  // Hide the ASE lookup form if validation is not required
+  aseLookupForm.style.display = "none";
+}
+
+// Function to fetch data from the ASE API
+async function getASEData(aseId, lastNameLookup) {
+  try {
+    const target = new URL(ASE_API_URL);
+    target.searchParams.set("aseId", aseId);
+    target.searchParams.set("LastName", lastNameLookup);
+
+    const proxyUrl = new URL(CORS_PROXY_SERVER);
+    proxyUrl.searchParams.set("target", target.href);
+
+    const response = await fetch(proxyUrl, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(ASE_LOOKUP_TIMEOUT_MS),
+    });
+
+    // Check if the response is successful. The proxy explains rejections
+    // (e.g. origin not allowed, upstream failed) in a JSON "error" field.
+    if (!response.ok) {
+      const detail = await response.json().then((body) => body.error, () => "");
+      throw new Error(`ASE lookup failed (${response.status})${detail ? `: ${detail}` : ""}`);
+    }
+
+    // Parse and return the JSON response
+    const result = await response.json();
+    return result;
+  } catch (error) {
+    console.error(error); // Log the error
+    alert("Error fetching data from ASE. Refresh page and try again. If this error is persistent, please contact ASE Customer Care at contactus@ase.com."); // Show an error message to the user
+    loadingContainer.style.display = "none"; // Hide the loading spinner
+    throw error; // Re-throw the error
+  }
+}
+
+// The ASE API may return these lists as a JSON string or as a native array.
+function parseList(value) {
+  if (Array.isArray(value)) return value;
+  return JSON.parse(value || "[]");
+}
+
+// Function to handle the data fetching process
+async function fetchData(aseId, lastNameLookup) {
+  const result = await getASEData(aseId, lastNameLookup); // Fetch data from the API
+
+  if (result.Result === "Success") {
+    // Parse the designations and certifications from the API response
+    const designations = parseList(result.Designations);
+    const certifications = parseList(result.Certifications);
+    const firstNameAccount = result.FirstName; // Technician's first name
+    const lastNameAccount = result.LastName; // Technician's last name
+    const lastNameScore = result.LastNameScore; // Matching score for the last name
+
+    // Handle the successful response
+    handleSuccess(result, designations, certifications, firstNameAccount, lastNameAccount, lastNameScore);
+  } else {
+    // Handle the failure response
+    handleFailure(result.Result);
+  }
+
+  // Hide the loading spinner
+  loadingContainer.style.display = "none";
+}
+
+// Function to handle a successful API response
+function handleSuccess(result, designations, certifications, firstNameAccount, lastNameAccount, lastNameScore) {
+  if (lastNameScore > 2) {
+    // Check if the validation requirement is "Any Designation"
+    if (["Any Designation", "Any designation", "Any", "any"].includes(validationRequirements)) {
+      validateAnyDesignation(designations, firstNameAccount, lastNameAccount);
+    } else {
+      validateSpecificRequirements(designations, certifications, firstNameAccount, lastNameAccount);
+    }
+  } else {
+    // Show an error message if the last name does not match
+    alert(`The name "${lastNameLookup}" is not an exact match to the technician’s myASE profile. Check the spelling and try again. If the spelling is correct, contact ASE Customer Care at contactus@ase.com.`);
+  }
+}
+
+// Function to validate if the technician has any designation
+function validateAnyDesignation(designations, firstNameAccount, lastNameAccount) {
+  if (designations.length === 0) {
+    designationList = "NONE ACTIVE"
+    // Show an error message if no designations are found
+    alert(`This technician does not meet the required designation or certification to purchase this product. User Designations: ${designationList}. Validation Requirements: ${validationRequirements}. If you believe the requirements are currently being met, contact ASE Customer Care at contactus@ase.com.`);
+  } else {
+    // Success: Populate the personalization field and submit the form
+    alert("Technician has required designation to purchase this product.");
+    if (personalization) {
+      personalization.value = `${firstNameAccount} ${lastNameAccount}`;
+    }
+    productForm.submit();
+  }
+}
+
+// Function to validate specific requirements
+function validateSpecificRequirements(designations, certifications, firstNameAccount, lastNameAccount) {
+  let matchingDesignationOrCertification = false;
+
+  // Check if any designation or certification matches the requirements
+  requirements.forEach(requirement => {
+    if (designations.some(designation => designation.custom_FriendlyName.trim() === requirement) ||
+        certifications.some(certification => certification.custom_FriendlyName.trim() === requirement)) {
+      matchingDesignationOrCertification = true;
+    }
+  });
+
+  if (matchingDesignationOrCertification) {
+    // Success: Populate the personalization field and submit the form
+    alert("The technician has the required designation or certification to purchase this product.");
+    if (personalization) {
+      personalization.value = `${firstNameAccount} ${lastNameAccount}`;
+    }
+    productForm.submit();
+  } else {
+    // Handle mismatched conditions if no matching designation or certification is found
+    checkMismatchConditions(designations, certifications);
+  }
+}
+
+// Function to handle mismatched conditions
+function checkMismatchConditions(designations, certifications) {
+  // Create a comma-separated list of designations and certifications
+  let designationList = designations.map(d => d.custom_FriendlyName.trim()).join(', ');
+  let certificationList = certifications.map(c => c.custom_FriendlyName.trim()).join(', ');
+
+  // Check if the designation list is empty and set it to "NONE ACTIVE" if true
+  if (designations.length === 0) {
+    designationList = "NONE ACTIVE";
+  }
+
+  // Check if a non-master is trying to purchase a master-level product
+  let nonMasterTryingForMaster = checkNonMasterTryingForMaster(designations, certifications);
+
+  // Check if a master is trying to purchase a non-master-level product
+  let masterTryingForNonMaster = checkMasterTryingForNonMaster(designations, certifications);
+
+  // Handle the case where a non-master is trying to purchase a master-level product
+  if (nonMasterTryingForMaster) {
+    alert(`This technician does not meet the required designation or certification to purchase this product. User Designations: ${designationList}. Validation Requirements: ${validationRequirements}. If you believe the requirements are currently being met, contact ASE Customer Care at contactus@ase.com.`);
+  }
+  // Handle the case where a master is trying to purchase a non-master-level product
+  else if (masterTryingForNonMaster) {
+    alert(`This technician does not meet the required designation or certification to purchase this product. User Designations: ${designationList}. Validation Requirements: ${validationRequirements}. If you believe the requirements are currently being met, contact ASE Customer Care at contactus@ase.com.`);
+  }
+  // Handle the case where the technician does not meet the required designation or certification
+  else {
+    alert(`This technician does not meet the required designation or certification to purchase this product. User Designations: ${designationList}. Validation Requirements: ${validationRequirements}. If you believe the requirements are currently being met, contact ASE Customer Care at contactus@ase.com.`);
+  }
+}
+
+// Function to check if a non-master is trying to purchase a master-level product
+function checkNonMasterTryingForMaster(designations, certifications) {
+  // Remove "Master" from the requirements to check for non-master matches
+  let requirementsWithoutMaster = requirements.map(req => req.replace("Master", "").trim());
+
+  // Return true if any designation or certification matches the non-master requirements
+  return requirementsWithoutMaster.some(req =>
+    designations.some(designation => designation.custom_FriendlyName.trim() === req) ||
+    certifications.some(certification => certification.custom_FriendlyName.trim() === req)
+  );
+}
+
+// Function to check if a master is trying to purchase a non-master-level product
+function checkMasterTryingForNonMaster(designations, certifications) {
+  // Add "Master" to the requirements to check for master matches
+  let requirementsWithMaster = requirements.map(req => `Master ${req}`);
+
+  // Return true if any designation or certification matches the master requirements
+  return requirementsWithMaster.some(req =>
+    designations.some(designation => designation.custom_FriendlyName.trim() === req) ||
+    certifications.some(certification => certification.custom_FriendlyName.trim() === req)
+  );
+}
+
+// Function to handle API failure responses
+function handleFailure(result) {
+  switch (result) {
+    case "Required information is missing":
+      alert("The required information is missing. Enter the valid ASE ID and name as it appears on the technician’s myASE profile.");
+      break;
+    case "No match on ASE ID":
+      alert("A record matching the ASE ID and/or last name cannot be found. This information must be entered as it appears on the technician’s myASE profile. If the ASE ID and last name are being entered correctly, contact ASE Customer Care at contactus@ase.com.");
+      break;
+    case "Technician is blocked":
+      alert("The record matching this ASE ID and name is blocked by ASE. If you believe this is an error, contact ASE Customer Care at contactus@ase.com.");
+      break;
+    default:
+      alert(`${result}`);
+      break;
+  }
+}
+</script>

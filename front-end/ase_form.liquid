@@ -1,0 +1,17 @@
+<form class="ase_lookup">
+    <div class="mb-3">
+        <label for="ase-id" class="form-label">ASE ID</label>
+        <input type="text" class="form-control" id="ase-id" aria-describedby="ase-id-help" placeholder="ASE-XXXX-XXXX">
+        <div id="ase-id-help" class="form-text">Please enter a valid ASE ID.</div>
+    </div>
+    <div class="mb-3">
+        <label for="ase-tech-last-name" class="form-label">Technician Last Name</label>
+        <input type="text" class="form-control" id="ase-tech-last-name" aria-describedby="ase-id-help">
+        <div id="ase-id-help" class="form-text">The technician's last name must match with the ID on record.
+        </div>
+    </div>
+    <hr>
+</form>
+<div class="loading-container">
+  <img src="{{ "centricity/images/loading_gear.svg" | asset_url }}">
+</div>
