@@ -4,6 +4,12 @@ const express = require('express');
 const cors = require('cors');
 const { createProxyMiddleware } = require('http-proxy-middleware');
 const morgan = require('morgan');
+const { HttpsProxyAgent } = require('https-proxy-agent');
+
+// Upstream APIs (e.g. ASE) allowlist our QuotaGuard static IP, so send all
+// outbound requests through it when it is configured.
+const outboundProxyUrl = process.env.QUOTAGUARDSTATIC_URL;
+const outboundAgent = outboundProxyUrl ? new HttpsProxyAgent(outboundProxyUrl) : undefined;
 
 const app = express();
 const port = process.env.PORT || 3000;
@@ -90,20 +96,21 @@ app.use((req, res, next) => {
     target.searchParams.set(parameter, process.env[envName]);
   }
   req.proxyTarget = target;
+  // Never forward the caller's credentials or origin upstream. Done here rather than in
+  // a proxyReq hook, which runs after headers are flushed when an agent is in use.
+  delete req.headers.authorization;
+  delete req.headers.cookie;
+  delete req.headers.origin;
   next();
 });
 
 app.use(createProxyMiddleware({
   changeOrigin: true,
+  agent: outboundAgent,
   proxyTimeout: 15000,
   router: (req) => req.proxyTarget.origin,
   pathRewrite: (_path, req) => req.proxyTarget.pathname + req.proxyTarget.search,
   on: {
-    proxyReq(proxyReq) {
-      proxyReq.removeHeader('Authorization');
-      proxyReq.removeHeader('Cookie');
-      proxyReq.removeHeader('Origin');
-    },
     proxyRes(proxyRes, req, res) {
       for (const header of Object.keys(proxyRes.headers)) {
         if (header.startsWith('access-control-') || header === 'set-cookie') {
@@ -125,4 +132,5 @@ app.use(createProxyMiddleware({
 
 const server = app.listen(port, () => {
   console.log(`CORS Proxy Server running on http://localhost:${server.address().port}`);
+  console.log(outboundAgent ? 'Outbound requests use the QuotaGuard static IP' : 'Outbound requests use the dyno IP');
 });
